@@ -1,7 +1,7 @@
 import torch.nn as nn
-from attention import MultiHeadAttention
-from ffn import FeedForwardNetwork
-from residual_connection import ResidualConnection
+from .attention import MultiHeadAttention
+from .ffn import FeedForwardNetwork
+from .residual_connection import ResidualConnection
 import copy
 
 

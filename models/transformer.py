@@ -1,13 +1,11 @@
 import torch.nn as nn
-from embedding import Embedding
-from positional_encoding import PositionalEncoding
-from encoder import EncoderLayer
-from encoder import Encoder
-from decoder import DecoderLayer
-from decoder import Decoder
-from attention import MultiHeadAttention
-from ffn import FeedForwardNetwork
-from projection import Projection
+from .embedding import Embedding
+from .positional_encoding import PositionalEncoding
+from .encoder import EncoderLayer, Encoder
+from .decoder import DecoderLayer, Decoder
+from .attention import MultiHeadAttention
+from .ffn import FeedForwardNetwork
+from .projection import Projection
 
 
 class Transformer(nn.Module):
@@ -34,9 +32,7 @@ class Transformer(nn.Module):
         enc_input = self.pos_encod(enc_input)
         return self.encoder(enc_input, enc_self_attn_mask)
 
-    def decode(
-        self, enc_output, dec_input, dec_self_attn_mask, dec_cross_attn_mask
-    ):
+    def decode(self, enc_output, dec_input, dec_self_attn_mask, dec_cross_attn_mask):
         # (batch, tgt_len) -> (batch, tgt_len, d_model)
         dec_input = self.dec_embed(dec_input)
         dec_input = self.pos_encod(dec_input)
