@@ -1,0 +1,35 @@
+from dataclasses import dataclass
+
+
+@dataclass
+class Config:
+    data_path: str = "data/multi30k"
+    train_size: int | None = 1024
+    val_size: int | None = 32
+    test_size: int | None = 32
+
+    # Tokenizer
+    tokenizer_path: str = "bpe_tokenizer.json"
+    bpe_vocab_size: int = 8000
+
+    # Model
+    N: int = 6
+    d_model: int = 512
+    d_ff: int = 2048
+    h: int = 8
+    seq_len: int = 5000
+    dropout: float = 0.1
+
+    # Training
+    epochs: int = 5
+    batch_size: int = 32
+    max_len: int = 128  # max tokens per sentence
+    label_smoothing: float = 0.1
+    log_every: int = 32  # print the loss every N steps
+
+    # Optimizer & Scheduler
+    lr: float = 0.0  # the Noam scheduler sets the real learning rate
+    betas: tuple = (0.9, 0.98)
+    eps: float = 1e-9
+    warmup_steps: int = 4000
+    noam_factor: float = 1.0
