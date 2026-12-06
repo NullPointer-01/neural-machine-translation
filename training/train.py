@@ -13,6 +13,14 @@ from nmt.training.scheduler import NoamScheduler
 cfg = Config()
 
 
+def get_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 def collate_fn(batch, max_len=cfg.max_len):
     pad_id = bpe.pad_id
     src_batch, tgt_batch = [], []
@@ -56,6 +64,9 @@ def collate_fn(batch, max_len=cfg.max_len):
         "n_tokens": (target != pad_id).sum().item(),
     }
 
+
+device = get_device()
+print(f"Using device:  {device}")
 
 train, val, test = datasets.load_dataset(
     "bentrevett/multi30k", split=["train", "validation", "test"]
@@ -113,7 +124,7 @@ model = build_transformer(
     h=cfg.h,
     seq_len=cfg.seq_len,
     dropout=cfg.dropout,
-)
+).to(device)
 
 optimizer = torch.optim.Adam(
     model.parameters(), lr=cfg.lr, betas=cfg.betas, eps=cfg.eps
@@ -148,13 +159,13 @@ def loss_fn(logits, target, n_tokens):
 def greedy_decode(enc_input, max_len):
     enc_self_attn_mask = (enc_input != bpe.pad_id)[:, None, None, :]
     enc_output = model.encode(enc_input, enc_self_attn_mask)
-    dec_input = torch.tensor([[bpe.bos_id]], dtype=torch.int64)
+    dec_input = torch.tensor([[bpe.bos_id]], dtype=torch.int64, device=enc_input.device)
     dec_cross_attn_mask = enc_self_attn_mask
 
     for _ in range(max_len - 1):
         T = dec_input.shape[1]
         dec_self_attn_mask = torch.tril(
-            torch.ones((T, T), dtype=torch.bool), diagonal=0
+            torch.ones((T, T), dtype=torch.bool, device=enc_input.device), diagonal=0
         )
         # (1, T, d_model)
         out = model.decode(
@@ -171,6 +182,10 @@ def greedy_decode(enc_input, max_len):
     return dec_input[0].tolist()
 
 
+def to_device(batch):
+    return {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
+
+
 epochs = cfg.epochs
 log_every = cfg.log_every
 max_len = cfg.max_len
@@ -182,6 +197,7 @@ for epoch in range(epochs):
     train_total_tokens = 0
 
     for step, batch in enumerate(train_loader, start=1):
+        batch = to_device(batch)
         optimizer.zero_grad()
 
         logits = model(
@@ -217,6 +233,7 @@ for epoch in range(epochs):
 
     with torch.no_grad():
         for step, batch in enumerate(val_loader, start=1):
+            batch = to_device(batch)
             logits = model(
                 batch["enc_input"],
                 batch["dec_input"],
@@ -242,7 +259,7 @@ for epoch in range(epochs):
 
         for row in val.select(range(3)):
             enc_input = torch.tensor(
-                [bpe.encode(row["en"], max_len)], dtype=torch.int64
+                [bpe.encode(row["en"], max_len)], dtype=torch.int64, device=device
             )
             pred = bpe.decode(greedy_decode(enc_input, max_len))
             print(f"English: {row['en']}, Pred: {pred}, Actual: {row['de']}")
