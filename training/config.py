@@ -28,6 +28,10 @@ class Config:
     log_every: int = 32  # print the loss every N steps
     checkpoint_dir: str = "checkpoints"
 
+    # Beam search
+    beam_size: int = 4
+    beam_alpha: float = 0.6
+
     # Optimizer & Scheduler
     lr: float = 0.0  # the Noam scheduler sets the real learning rate
     betas: tuple = (0.9, 0.98)

@@ -227,6 +227,75 @@ def greedy_decode(enc_input, max_len):
     return dec_input[0].tolist()
 
 
+def beam_search(enc_input, max_len):
+    beam_size = cfg.beam_size
+    alpha = cfg.beam_alpha
+
+    enc_self_attn_mask = (enc_input != bpe.pad_id)[:, None, None, :]
+    enc_output = model.encode(enc_input, enc_self_attn_mask).expand(beam_size, -1, -1)
+    dec_cross_attn_mask = enc_self_attn_mask
+
+    sequences = torch.full(
+        (beam_size, 1), bpe.bos_id, dtype=torch.int64, device=enc_input.device
+    )
+    beam_scores = torch.full((beam_size,), float("-inf"), device=enc_input.device)
+    beam_scores[0] = 0.0
+
+    finished = torch.zeros(beam_size, dtype=torch.bool, device=enc_input.device)
+    lengths = torch.zeros(beam_size, dtype=torch.int64, device=enc_input.device)
+
+    for _ in range(max_len - 1):
+        T = sequences.shape[1]
+        dec_self_attn_mask = torch.tril(
+            torch.ones((T, T), dtype=torch.bool, device=enc_input.device), diagonal=0
+        )
+
+        out = model.decode(
+            enc_output, sequences, dec_self_attn_mask, dec_cross_attn_mask
+        )
+
+        logits = model.project(out[:, -1, :])
+
+        # Finished beams must not generate more tokens.
+        # Continue with padding token only
+        if finished.any():
+            logits[finished, :] = float("-inf")
+            logits[finished, bpe.pad_id] = 0.0
+
+        candidate_scores = beam_scores.unsqueeze(1) + logits
+        candidate_lengths = (
+            lengths.unsqueeze(1) + (~finished).long().unsqueeze(1)
+        ).expand_as(candidate_scores)
+
+        # GNMT-style Length penalty
+        length_penalty = ((5 + candidate_lengths.float()) / 6.0) ** alpha
+        ranking_scores = candidate_scores / length_penalty
+
+        _, top_indices = torch.topk(ranking_scores.reshape(-1), k=beam_size)
+        vocab_size = logits.shape[1]
+
+        parent_beams = top_indices // vocab_size
+        next_tokens = top_indices % vocab_size
+
+        beam_scores = candidate_scores.reshape(-1)[top_indices]
+        lengths = candidate_lengths.reshape(-1)[top_indices]
+
+        # Reconstruct next set of sequences.
+        sequences = torch.cat(
+            [sequences[parent_beams], next_tokens.unsqueeze(1)], dim=1
+        )
+
+        finished = finished[parent_beams] | (next_tokens == bpe.eos_id)
+        # Stop when every beam has generated EOS.
+        if finished.all():
+            break
+
+    final_penalty = ((5 + lengths.float()) / 6.0) ** alpha
+    beam_scores /= final_penalty
+
+    return sequences[torch.argmax(beam_scores)].tolist()
+
+
 def to_device(batch):
     return {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
 
