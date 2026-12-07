@@ -26,6 +26,7 @@ class Config:
     max_len: int = 128  # max tokens per sentence
     label_smoothing: float = 0.1
     log_every: int = 32  # print the loss every N steps
+    checkpoint_dir: str = "checkpoints"
 
     # Optimizer & Scheduler
     lr: float = 0.0  # the Noam scheduler sets the real learning rate

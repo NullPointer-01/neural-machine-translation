@@ -1,3 +1,5 @@
+import dataclasses
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -19,6 +21,25 @@ def get_device():
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+def get_rng_states():
+    states = {"cpu": torch.get_rng_state()}
+
+    if torch.cuda.is_available():
+        states["cuda"] = torch.cuda.get_rng_state_all()
+    if torch.backends.mps.is_available():
+        states["mps"] = torch.mps.get_rng_state()
+    return states
+
+
+def set_rng_states(states):
+    torch.set_rng_state(states["cpu"])
+
+    if "cuda" in states and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(states["cuda"])
+    if "mps" in states and torch.backends.mps.is_available():
+        torch.mps.set_rng_state(states["mps"])
 
 
 def collate_fn(batch, max_len=cfg.max_len):
@@ -66,11 +87,7 @@ def collate_fn(batch, max_len=cfg.max_len):
 
 
 device = get_device()
-print(f"Using device:  {device}")
-
-train, val, test = datasets.load_dataset(
-    "bentrevett/multi30k", split=["train", "validation", "test"]
-)
+print(f"Using device: {device}")
 
 ds = datasets.load_dataset("bentrevett/multi30k")
 ds.save_to_disk("data/multi30k")
@@ -79,6 +96,8 @@ ds.save_to_disk("data/multi30k")
 def subset(split, n):
     return split if n is None else split.select(range(min(n, len(split))))
 
+
+torch.manual_seed(42)
 
 ds = datasets.load_from_disk(cfg.data_path)
 train = subset(ds["train"], cfg.train_size)
@@ -89,7 +108,17 @@ train_ds = TranslationDataset(train)
 val_ds = TranslationDataset(val)
 test_ds = TranslationDataset(test)
 
-bpe = BPETokenizer(train_ds, path=cfg.tokenizer_path, vocab_size=cfg.bpe_vocab_size)
+CHECKPOINT_DIR = cfg.checkpoint_dir
+os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+
+CHECKPOINT_PATH = os.path.join(CHECKPOINT_DIR, "last.pt")
+BEST_PATH = os.path.join(CHECKPOINT_DIR, "best.pt")
+
+bpe = BPETokenizer(
+    train_ds,
+    path=os.path.join(CHECKPOINT_DIR, cfg.tokenizer_path),
+    vocab_size=cfg.bpe_vocab_size,
+)
 
 train_loader = DataLoader(
     train_ds,
@@ -132,6 +161,22 @@ optimizer = torch.optim.Adam(
 scheduler = NoamScheduler(
     optimizer, cfg.d_model, warmup_steps=cfg.warmup_steps, factor=cfg.noam_factor
 )
+
+# Checkpointing
+start_epoch = 0
+best_loss = float("inf")
+
+if os.path.exists(CHECKPOINT_PATH):
+    checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
+
+    start_epoch = checkpoint["start_epoch"]
+    best_loss = checkpoint["best_loss"]
+
+    model.load_state_dict(checkpoint["model_state_dict"])
+    optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+
+    set_rng_states(checkpoint["rng_states"])
 
 
 def loss_fn(logits, target, n_tokens):
@@ -190,7 +235,7 @@ epochs = cfg.epochs
 log_every = cfg.log_every
 max_len = cfg.max_len
 
-for epoch in range(epochs):
+for epoch in range(start_epoch, epochs):
     model.train()
 
     train_total_loss = 0.0
@@ -253,9 +298,22 @@ for epoch in range(epochs):
                     f"epoch {epoch + 1}/{epochs} | val step {step}/{len(val_loader)} | loss {val_loss.item():.4f}"
                 )
 
-        print(
-            f"epoch {epoch + 1}/{epochs} | Val Avg. Loss {val_total_loss / val_total_tokens:.4f}"
-        )
+        val_avg_loss = val_total_loss / val_total_tokens
+        print(f"epoch {epoch + 1}/{epochs} | Val Avg. Loss {val_avg_loss:.4f}")
+
+        if val_avg_loss < best_loss:
+            best_loss = val_avg_loss
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "config": dataclasses.asdict(cfg),
+                    "epoch": epoch + 1,
+                    "val_loss": best_loss,
+                },
+                BEST_PATH,
+            )
+
+            print(f"Best loss saved: {best_loss}, epoch {epoch + 1}/{epochs}")
 
         for row in val.select(range(3)):
             enc_input = torch.tensor(
@@ -264,5 +322,15 @@ for epoch in range(epochs):
             pred = bpe.decode(greedy_decode(enc_input, max_len))
             print(f"English: {row['en']}, Pred: {pred}, Actual: {row['de']}")
 
+    checkpoint = {
+        "start_epoch": epoch + 1,
+        "best_loss": best_loss,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "rng_states": get_rng_states(),
+        "config": dataclasses.asdict(cfg),
+    }
+    torch.save(checkpoint, CHECKPOINT_PATH)
 
 print("Complete")
