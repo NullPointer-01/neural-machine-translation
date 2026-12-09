@@ -256,12 +256,10 @@ def main():
         collate_fn=collate,
     )
 
-    src_vocab_size = bpe.vocab_size
-    tgt_vocab_size = bpe.vocab_size
+    vocab_size = bpe.vocab_size  # shared BPE: source and target use one vocabulary
 
     model = build_transformer(
-        src_vocab_size,
-        tgt_vocab_size,
+        vocab_size,
         N=cfg.N,
         d_model=cfg.d_model,
         d_ff=cfg.d_ff,

@@ -60,8 +60,7 @@ class Transformer(nn.Module):
 
 
 def build_transformer(
-    src_vocab_size,
-    tgt_vocab_size,
+    vocab_size,
     N=6,
     d_model=512,
     d_ff=2048,
@@ -74,7 +73,7 @@ def build_transformer(
     enc_ffn = FeedForwardNetwork(d_model, d_ff, dropout)
     encoderLayer = EncoderLayer(enc_self_attention, enc_ffn, d_model, dropout)
     encoder = Encoder(encoderLayer, N)
-    enc_embed = Embedding(d_model, src_vocab_size)
+    enc_embed = Embedding(d_model, vocab_size)
 
     # Decoder
     dec_self_attention = MultiHeadAttention(h, d_model, dropout)
@@ -84,11 +83,11 @@ def build_transformer(
         dec_self_attention, dec_cross_attention, dec_ffn, d_model, dropout
     )
     decoder = Decoder(decoderLayer, N)
-    dec_embed = Embedding(d_model, tgt_vocab_size)
+    dec_embed = Embedding(d_model, vocab_size)
 
     # Positional Encoding is reused for both encoder and decoder
     pos_encod = PositionalEncoding(seq_len, d_model, dropout)
-    projection = Projection(d_model, tgt_vocab_size)
+    projection = Projection(d_model, vocab_size)
 
     model = Transformer(
         encoder,
@@ -98,6 +97,10 @@ def build_transformer(
         pos_encod,
         projection,
     )
+
+    # Weight tying - Both embedding layers and the pre-softmax linear layer share one matrix
+    dec_embed.embedding.weight = projection.linear.weight
+    enc_embed.embedding.weight = projection.linear.weight
 
     # Xavier initialization
     for p in model.parameters():
