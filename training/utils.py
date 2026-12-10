@@ -1,4 +1,5 @@
 import torch
+from sacrebleu.metrics import BLEU
 
 
 def greedy_decode(model, bpe, enc_input, max_len):
@@ -91,3 +92,21 @@ def beam_search(model, bpe, enc_input, max_len, beam_size, alpha):
     beam_scores /= final_penalty
 
     return sequences[torch.argmax(beam_scores)].tolist()
+
+
+@torch.no_grad()
+def compute_bleu(model, bpe, rows, device, max_len, beam_size, alpha):
+    model.eval()
+    hypotheses, references = [], []
+
+    for row in rows:
+        enc_input = torch.tensor(
+            [bpe.encode(row["en"], max_len)], dtype=torch.int64, device=device
+        )
+        ids = beam_search(model, bpe, enc_input, max_len, beam_size, alpha)
+        hypotheses.append(bpe.decode(ids))
+        references.append(row["de"])
+
+    metric = BLEU()
+    bleu = metric.corpus_score(hypotheses, [references])
+    return bleu, metric.get_signature()
