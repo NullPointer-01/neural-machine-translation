@@ -13,7 +13,7 @@ from nmt.data.tokenizer import BPETokenizer
 from nmt.models.transformer import build_transformer
 from nmt.training.config import Config
 from nmt.training.scheduler import NoamScheduler
-from nmt.training.utils import greedy_decode
+from nmt.training.utils import compute_bleu, greedy_decode
 
 
 def get_device():
@@ -41,6 +41,12 @@ def set_rng_states(states):
         torch.cuda.set_rng_state_all(states["cuda"])
     if "mps" in states and torch.backends.mps.is_available():
         torch.mps.set_rng_state(states["mps"])
+
+
+def cycle(loader):
+    while True:
+        for batch in loader:
+            yield batch
 
 
 def subset(split, n):
@@ -116,15 +122,26 @@ def loss_fn(logits, target, n_tokens, pad_id, label_smoothing):
     return loss
 
 
-def train_epoch(
-    model, loader, optimizer, scheduler, criterion, device, epoch, epochs, log_every
+def train_steps(
+    n_steps,
+    model,
+    batches,
+    optimizer,
+    scheduler,
+    criterion,
+    device,
+    global_step,
+    max_steps,
+    log_every,
 ):
     model.train()
 
     total_loss = 0.0
     total_tokens = 0
 
-    for step, batch in enumerate(loader, start=1):
+    for i in range(1, n_steps + 1):
+        current_step = global_step + i
+        batch = next(batches)
         batch = to_device(batch, device)
         optimizer.zero_grad()
 
@@ -146,24 +163,22 @@ def train_epoch(
         total_loss += loss.item() * n_tokens
         total_tokens += n_tokens
 
-        if step % log_every == 0:
-            print(
-                f"epoch {epoch + 1}/{epochs} | step {step}/{len(loader)} | loss {loss.item():.4f}"
-            )
+        if current_step % log_every == 0:
+            print(f"step {current_step}/{max_steps} | loss {loss.item():.4f}")
 
     avg_loss = total_loss / total_tokens
-    print(f"epoch {epoch + 1}/{epochs} | Train Avg. Loss {avg_loss:.4f}")
+    print(f"step {global_step + n_steps}/{max_steps} | Train Avg. Loss {avg_loss:.4f}")
     return avg_loss
 
 
 @torch.no_grad()
-def evaluate(model, loader, criterion, device, epoch, epochs, log_every):
+def evaluate(model, loader, criterion, device, log_every):
     model.eval()
 
     total_loss = 0.0
     total_tokens = 0
 
-    for step, batch in enumerate(loader, start=1):
+    for i, batch in enumerate(loader, start=1):
         batch = to_device(batch, device)
         logits = model(
             batch["enc_input"],
@@ -179,14 +194,10 @@ def evaluate(model, loader, criterion, device, epoch, epochs, log_every):
         total_loss += loss.item() * n_tokens
         total_tokens += n_tokens
 
-        if step % log_every == 0:
-            print(
-                f"epoch {epoch + 1}/{epochs} | val step {step}/{len(loader)} | loss {loss.item():.4f}"
-            )
+        if i % log_every == 0:
+            print(f"val batch {i}/{len(loader)} | loss {loss.item():.4f}")
 
-    avg_loss = total_loss / total_tokens
-    print(f"epoch {epoch + 1}/{epochs} | Val Avg. Loss {avg_loss:.4f}")
-    return avg_loss
+    return total_loss / total_tokens
 
 
 @torch.no_grad()
@@ -275,18 +286,16 @@ def main():
         optimizer, cfg.d_model, warmup_steps=cfg.warmup_steps, factor=cfg.noam_factor
     )
 
-    criterion = partial(
-        loss_fn, pad_id=bpe.pad_id, label_smoothing=cfg.label_smoothing
-    )
+    criterion = partial(loss_fn, pad_id=bpe.pad_id, label_smoothing=cfg.label_smoothing)
 
     # Checkpointing
-    start_epoch = 0
+    resume_step = 0
     best_loss = float("inf")
 
     if os.path.exists(checkpoint_path):
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
 
-        start_epoch = checkpoint["start_epoch"]
+        resume_step = checkpoint["global_step"]
         best_loss = checkpoint["best_loss"]
 
         model.load_state_dict(checkpoint["model_state_dict"])
@@ -295,23 +304,28 @@ def main():
 
         set_rng_states(checkpoint["rng_states"])
 
-    epochs = cfg.epochs
+    max_steps = cfg.max_steps  # Total training steps
+    batches = cycle(train_loader)
+    global_step = resume_step  # Optimizer updates completed so far
 
-    for epoch in range(start_epoch, epochs):
-        train_epoch(
+    while global_step < max_steps:
+        n_steps = min(cfg.eval_every, max_steps - global_step)
+        train_steps(
+            n_steps,
             model,
-            train_loader,
+            batches,
             optimizer,
             scheduler,
             criterion,
             device,
-            epoch,
-            epochs,
+            global_step,
+            max_steps,
             cfg.log_every,
         )
-        val_loss = evaluate(
-            model, val_loader, criterion, device, epoch, epochs, cfg.log_every
-        )
+        global_step += n_steps
+
+        val_loss = evaluate(model, val_loader, criterion, device, cfg.log_every)
+        print(f"step {global_step}/{max_steps} | Val Avg. Loss {val_loss:.4f}")
 
         if val_loss < best_loss:
             best_loss = val_loss
@@ -319,20 +333,20 @@ def main():
                 {
                     "model_state_dict": model.state_dict(),
                     "config": dataclasses.asdict(cfg),
-                    "epoch": epoch + 1,
+                    "global_step": global_step,
                     "val_loss": best_loss,
                 },
                 best_path,
             )
 
-            print(f"Best loss saved: {best_loss}, epoch {epoch + 1}/{epochs}")
+            print(f"Best loss saved: {best_loss}, step {global_step}/{max_steps}")
 
         show_samples(
             model, bpe, val.select(range(min(3, len(val)))), device, cfg.max_len
         )
 
         checkpoint = {
-            "start_epoch": epoch + 1,
+            "global_step": global_step,
             "best_loss": best_loss,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
