@@ -6,9 +6,11 @@ import datasets
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from nmt.data.dataset import TranslationDataset
+from nmt.data.sampler import RandomBatchSampler
 from nmt.data.tokenizer import BPETokenizer
 from nmt.models.transformer import build_transformer
 from nmt.training.config import Config
@@ -57,26 +59,13 @@ def to_device(batch, device):
     return {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
 
 
-def collate_fn(batch, bpe, max_len):
-    pad_id = bpe.pad_id
-    src_batch, tgt_batch = [], []
+def collate_fn(batch, pad_id):
+    # Pad to the longest sentence in this batch
+    src_batch = [torch.tensor(src, dtype=torch.int64) for src, _ in batch]
+    tgt_batch = [torch.tensor(tgt, dtype=torch.int64) for _, tgt in batch]
 
-    for row in batch:
-        src = torch.tensor(bpe.encode(row["en"], max_len), dtype=torch.int64)
-        tgt = torch.tensor(bpe.encode(row["de"], max_len), dtype=torch.int64)
-
-        src_batch.append(src)
-        tgt_batch.append(tgt)
-
-    padded_src = [
-        F.pad(src, (0, max_len - len(src)), value=pad_id) for src in src_batch
-    ]
-    padded_tgt = [
-        F.pad(tgt, (0, max_len - len(tgt)), value=pad_id) for tgt in tgt_batch
-    ]
-
-    padded_src = torch.stack(padded_src)  # (B, S)
-    padded_tgt = torch.stack(padded_tgt)
+    padded_src = pad_sequence(src_batch, batch_first=True, padding_value=pad_id)
+    padded_tgt = pad_sequence(tgt_batch, batch_first=True, padding_value=pad_id)
 
     dec_input = padded_tgt[:, :-1]  # (B, T)
     target = padded_tgt[:, 1:]
@@ -228,10 +217,6 @@ def main():
     val = subset(ds["validation"], cfg.val_size)
     test = subset(ds["test"], cfg.test_size)
 
-    train_ds = TranslationDataset(train)
-    val_ds = TranslationDataset(val)
-    test_ds = TranslationDataset(test)
-
     checkpoint_dir = cfg.checkpoint_dir
     os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -239,31 +224,26 @@ def main():
     best_path = os.path.join(checkpoint_dir, "best.pt")
 
     bpe = BPETokenizer(
-        train_ds,
+        train,
         path=os.path.join(checkpoint_dir, cfg.tokenizer_path),
         vocab_size=cfg.bpe_vocab_size,
     )
 
-    collate = partial(collate_fn, bpe=bpe, max_len=cfg.max_len)
+    train_ds = TranslationDataset(bpe, train, cfg.max_len)
+    val_ds = TranslationDataset(bpe, val, cfg.max_len)
 
+    collate = partial(collate_fn, pad_id=bpe.pad_id)
+
+    # Token-based batching
     train_loader = DataLoader(
         train_ds,
-        batch_size=cfg.batch_size,
-        shuffle=True,
+        batch_sampler=RandomBatchSampler(train_ds, cfg.max_tokens, shuffle=True),
         collate_fn=collate,
     )
 
     val_loader = DataLoader(
         val_ds,
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        collate_fn=collate,
-    )
-
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=cfg.batch_size,
-        shuffle=False,
+        batch_sampler=RandomBatchSampler(val_ds, cfg.max_tokens, shuffle=False),
         collate_fn=collate,
     )
 

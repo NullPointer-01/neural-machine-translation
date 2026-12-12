@@ -22,8 +22,8 @@ class Config:
 
     # Training
     max_steps: int = 5
-    batch_size: int = 32
     max_len: int = 128  # max tokens per sentence
+    max_tokens: int = 4096  # max src/tgt tokens per batch
     label_smoothing: float = 0.1
     eval_every: int = 32  # evaluate + save a checkpoint every N updates
     log_every: int = 32  # print the loss every N steps
