@@ -19,7 +19,7 @@ class NoamScheduler(LRScheduler):
         super().__init__(optimizer, last_epoch)
 
     def get_lr(self):
-        step_num = max(self.last_epoch, 1)
+        step_num = self.last_epoch + 1
         lr = (
             self.factor
             * pow(self.d_model, -0.5)

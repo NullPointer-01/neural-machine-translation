@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 @dataclass
 class Config:
+    seed: int = 42
+
     data_path: str = "data/multi30k"
     train_size: int | None = 1024
     val_size: int | None = 32
@@ -23,6 +25,7 @@ class Config:
     # Training
     max_steps: int = 5
     max_len: int = 128  # max tokens per sentence
+    max_extra_len: int = 50  # decoding stops at source length + max_extra_len
     max_tokens: int = 4096  # max src/tgt tokens per micro-batch
     accum_steps: int = 1  # micro-batches per optimizer update
     label_smoothing: float = 0.1

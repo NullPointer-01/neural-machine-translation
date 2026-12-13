@@ -155,6 +155,7 @@ def train_steps(
             scaled_loss = loss * n_tokens / accum_tokens
             scaled_loss.backward()
 
+        lr = scheduler.get_last_lr()[0]  # the learning rate used for this update
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad()
@@ -164,7 +165,8 @@ def train_steps(
 
         if current_step % log_every == 0:
             print(
-                f"step {current_step}/{max_steps} | loss {accum_loss / accum_tokens:.4f}"
+                f"step {current_step}/{max_steps} | "
+                f"loss {accum_loss / accum_tokens:.4f} | lr {lr:.2e}"
             )
 
     avg_loss = total_loss / total_tokens
@@ -202,14 +204,15 @@ def evaluate(model, loader, criterion, device, log_every):
 
 
 @torch.no_grad()
-def show_samples(model, bpe, rows, device, max_len):
+def show_samples(model, bpe, rows, device, max_len, extra_len):
     model.eval()
 
     for row in rows:
         enc_input = torch.tensor(
             [bpe.encode(row["en"], max_len)], dtype=torch.int64, device=device
         )
-        pred = bpe.decode(greedy_decode(model, bpe, enc_input, max_len))
+        out_len = enc_input.shape[1] + extra_len
+        pred = bpe.decode(greedy_decode(model, bpe, enc_input, out_len))
         print(f"English: {row['en']}, Pred: {pred}, Actual: {row['de']}")
 
 
@@ -222,7 +225,7 @@ def main():
     # ds = datasets.load_dataset("bentrevett/multi30k")
     # ds.save_to_disk("data/multi30k")
 
-    torch.manual_seed(42)
+    torch.manual_seed(cfg.seed)
 
     ds = datasets.load_from_disk(cfg.data_path)
     train = subset(ds["train"], cfg.train_size)
@@ -335,7 +338,12 @@ def main():
             print(f"Best loss saved: {best_loss}, step {global_step}/{max_steps}")
 
         show_samples(
-            model, bpe, val.select(range(min(3, len(val)))), device, cfg.max_len
+            model,
+            bpe,
+            val.select(range(min(3, len(val)))),
+            device,
+            cfg.max_len,
+            cfg.max_extra_len,
         )
 
         checkpoint = {

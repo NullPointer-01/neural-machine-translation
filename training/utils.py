@@ -95,7 +95,7 @@ def beam_search(model, bpe, enc_input, max_len, beam_size, alpha):
 
 
 @torch.no_grad()
-def compute_bleu(model, bpe, rows, device, max_len, beam_size, alpha):
+def compute_bleu(model, bpe, rows, device, max_len, extra_len, beam_size, alpha):
     model.eval()
     hypotheses, references = [], []
 
@@ -103,7 +103,8 @@ def compute_bleu(model, bpe, rows, device, max_len, beam_size, alpha):
         enc_input = torch.tensor(
             [bpe.encode(row["en"], max_len)], dtype=torch.int64, device=device
         )
-        ids = beam_search(model, bpe, enc_input, max_len, beam_size, alpha)
+        out_len = enc_input.shape[1] + extra_len
+        ids = beam_search(model, bpe, enc_input, out_len, beam_size, alpha)
         hypotheses.append(bpe.decode(ids))
         references.append(row["de"])
 
