@@ -122,6 +122,7 @@ def train_steps(
     global_step,
     max_steps,
     log_every,
+    accum_steps=1,
 ):
     model.train()
 
@@ -130,30 +131,41 @@ def train_steps(
 
     for i in range(1, n_steps + 1):
         current_step = global_step + i
-        batch = next(batches)
-        batch = to_device(batch, device)
-        optimizer.zero_grad()
 
-        logits = model(
-            batch["enc_input"],
-            batch["dec_input"],
-            batch["enc_self_attn_mask"],
-            batch["dec_self_attn_mask"],
-            batch["dec_cross_attn_mask"],
-        )
+        microbatches = [next(batches) for _ in range(accum_steps)]
+        accum_tokens = sum(micro["n_tokens"] for micro in microbatches)
+        accum_loss = 0.0
 
-        n_tokens = batch["n_tokens"]
-        loss = criterion(logits, batch["target"], n_tokens)
+        for micro in microbatches:
+            micro = to_device(micro, device)
+            logits = model(
+                micro["enc_input"],
+                micro["dec_input"],
+                micro["enc_self_attn_mask"],
+                micro["dec_self_attn_mask"],
+                micro["dec_cross_attn_mask"],
+            )
 
-        loss.backward()
+            n_tokens = micro["n_tokens"]
+            loss = criterion(logits, micro["target"], n_tokens)
+
+            # Accumulate stats every microbatch
+            accum_loss += loss.item() * n_tokens
+
+            scaled_loss = loss * n_tokens / accum_tokens
+            scaled_loss.backward()
+
         optimizer.step()
         scheduler.step()
+        optimizer.zero_grad()
 
-        total_loss += loss.item() * n_tokens
-        total_tokens += n_tokens
+        total_loss += accum_loss
+        total_tokens += accum_tokens
 
         if current_step % log_every == 0:
-            print(f"step {current_step}/{max_steps} | loss {loss.item():.4f}")
+            print(
+                f"step {current_step}/{max_steps} | loss {accum_loss / accum_tokens:.4f}"
+            )
 
     avg_loss = total_loss / total_tokens
     print(f"step {global_step + n_steps}/{max_steps} | Train Avg. Loss {avg_loss:.4f}")
@@ -301,6 +313,7 @@ def main():
             global_step,
             max_steps,
             cfg.log_every,
+            cfg.accum_steps,
         )
         global_step += n_steps
 
