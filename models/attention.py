@@ -1,6 +1,8 @@
+import math
+
 import torch
 import torch.nn as nn
-import math
+import torch.nn.functional as F
 
 
 class MultiHeadAttention(nn.Module):
@@ -18,6 +20,10 @@ class MultiHeadAttention(nn.Module):
         self.w_o = nn.Linear(d_model, d_model, bias=False)
         self.dropout = nn.Dropout(dropout)
 
+        # For attention visualization
+        self.store_attn = False
+        self.attn = None
+
     def forward(self, q, k, v, mask):
         # (batch, seq_len, d_model) -> (batch, seq_len, d_model)
         query = self.w_q(q)
@@ -33,17 +39,24 @@ class MultiHeadAttention(nn.Module):
         key = key.view(b, k_len, self.h, self.d_k).transpose(1, 2)
         value = value.view(b, k_len, self.h, self.d_k).transpose(1, 2)
 
-        # (batch, h, q_len, k_len)
-        scores = torch.matmul(query / math.sqrt(self.d_k), key.transpose(2, 3))
+        if self.store_attn:
+            # (batch, h, q_len, k_len)
+            scores = torch.matmul(query / math.sqrt(self.d_k), key.transpose(2, 3))
+            if mask is not None:
+                scores = scores.masked_fill_(mask == 0, torch.finfo(scores.dtype).min)
+            self.attn = scores.softmax(dim=-1)
 
-        if mask is not None:
-            scores.masked_fill_(mask == 0, torch.finfo(scores.dtype).min)
-
-        # Save attention scores for visualization
-        self.attn = self.dropout(scores.softmax(dim=3))
-
-        # (batch, h, q_len, d_k)
-        out = torch.matmul(self.attn, value)
+            # (batch, h, q_len, d_k)
+            out = torch.matmul(self.dropout(self.attn), value)
+        else:
+            # Fused kernel operation
+            out = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=mask,
+                dropout_p=self.dropout.p if self.training else 0.0,
+            )
 
         # (batch, h, q_len, d_k) -> (batch, q_len, d_model) - Back to query shape
         out = out.transpose(1, 2).contiguous().view(b, q_len, self.d_model)

@@ -185,7 +185,7 @@ def train_steps(
     if scaler is None:
         scaler = torch.amp.GradScaler(device.type, enabled=False)
 
-    total_loss = 0.0
+    total_loss = torch.zeros((), device=device)
     total_tokens = 0
 
     start = time.perf_counter()
@@ -195,7 +195,7 @@ def train_steps(
 
         microbatches = [next(batches) for _ in range(accum_steps)]
         accum_tokens = sum(micro["n_tokens"] for micro in microbatches)
-        accum_loss = 0.0
+        accum_loss = torch.zeros((), device=device)
 
         for micro in microbatches:
             micro = to_device(micro, device)
@@ -212,8 +212,8 @@ def train_steps(
             n_tokens = micro["n_tokens"]
             loss = criterion(logits, micro["target"], n_tokens)
 
-            # Accumulate stats every microbatch
-            accum_loss += loss.item() * n_tokens
+            # Accumulate stats every microbatch, without waiting for the GPU
+            accum_loss += loss.detach() * n_tokens
 
             weighted_loss = loss * n_tokens / accum_tokens
             scaler.scale(weighted_loss).backward()
@@ -232,10 +232,10 @@ def train_steps(
         if current_step % log_every == 0:
             logger.info(
                 f"step {current_step}/{max_steps} | "
-                f"loss {accum_loss / accum_tokens:.4f} | lr {lr:.2e}"
+                f"loss {accum_loss.item() / accum_tokens:.4f} | lr {lr:.2e}"
             )
 
-    avg_loss = total_loss / total_tokens
+    avg_loss = total_loss.item() / total_tokens
     train_time = time.perf_counter() - start
     logger.info(
         f"step {global_step + n_steps}/{max_steps} | Train Avg. Loss {avg_loss:.4f} | "
@@ -248,7 +248,7 @@ def train_steps(
 def evaluate(model, loader, criterion, device, log_every, amp_dtype=None):
     model.eval()
 
-    total_loss = 0.0
+    total_loss = torch.zeros((), device=device)
     total_tokens = 0
 
     for i, batch in enumerate(loader, start=1):
@@ -265,13 +265,13 @@ def evaluate(model, loader, criterion, device, log_every, amp_dtype=None):
         n_tokens = batch["n_tokens"]
         loss = criterion(logits, batch["target"], n_tokens)
 
-        total_loss += loss.item() * n_tokens
+        total_loss += loss * n_tokens
         total_tokens += n_tokens
 
         if i % log_every == 0:
             logger.info(f"val batch {i}/{len(loader)} | loss {loss.item():.4f}")
 
-    return total_loss / total_tokens
+    return total_loss.item() / total_tokens
 
 
 @torch.no_grad()
@@ -364,8 +364,10 @@ def main():
     n_params = sum(p.numel() for p in model.parameters())
     logger.info(f"Model parameters: {n_params / 1e6:.1f}M")
 
+    # Fused Adam: one kernel for all parameter updates (CUDA only)
+    fused = device.type == "cuda"
     optimizer = torch.optim.Adam(
-        model.parameters(), lr=cfg.lr, betas=cfg.betas, eps=cfg.eps
+        model.parameters(), lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, fused=fused
     )
     scheduler = NoamScheduler(
         optimizer, cfg.d_model, warmup_steps=cfg.warmup_steps, factor=cfg.noam_factor
@@ -404,6 +406,12 @@ def main():
     else:
         logger.info(f"No checkpoint at {checkpoint_path}, starting from step 0")
 
+    if cfg.compile_model and device.type == "cuda":
+        train_model = torch.compile(model, dynamic=True)
+        logger.info("torch.compile enabled")
+    else:
+        train_model = model
+
     max_steps = cfg.max_steps  # Total training steps
     batches = cycle(train_loader)
     global_step = resume_step  # Optimizer updates completed so far
@@ -421,7 +429,7 @@ def main():
         n_steps = min(cfg.eval_every, max_steps - global_step)
         train_steps(
             n_steps,
-            model,
+            train_model,
             batches,
             optimizer,
             scheduler,
@@ -438,7 +446,7 @@ def main():
 
         t0 = time.perf_counter()
         val_loss = evaluate(
-            model, val_loader, criterion, device, cfg.log_every, amp_dtype
+            train_model, val_loader, criterion, device, cfg.log_every, amp_dtype
         )
         logger.info(
             f"step {global_step}/{max_steps} | Val Avg. Loss {val_loss:.4f} | "
@@ -481,7 +489,9 @@ def main():
             "config": dataclasses.asdict(cfg),
         }
         torch.save(checkpoint, checkpoint_path)
-        logger.info(f"Checkpoint saved: {checkpoint_path} (step {global_step}/{max_steps})")
+        logger.info(
+            f"Checkpoint saved: {checkpoint_path} (step {global_step}/{max_steps})"
+        )
 
         block_time = time.perf_counter() - block_start
         eta = (max_steps - global_step) / n_steps * block_time
