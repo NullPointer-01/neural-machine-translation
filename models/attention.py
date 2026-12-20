@@ -34,11 +34,10 @@ class MultiHeadAttention(nn.Module):
         value = value.view(b, k_len, self.h, self.d_k).transpose(1, 2)
 
         # (batch, h, q_len, k_len)
-        scores = torch.matmul(query, key.transpose(2, 3)) / math.sqrt(self.d_k)
+        scores = torch.matmul(query / math.sqrt(self.d_k), key.transpose(2, 3))
 
-        # Apply mask
         if mask is not None:
-            scores.masked_fill_(mask == 0, -1e9)
+            scores.masked_fill_(mask == 0, torch.finfo(scores.dtype).min)
 
         # Save attention scores for visualization
         self.attn = self.dropout(scores.softmax(dim=3))

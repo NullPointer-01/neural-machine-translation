@@ -27,6 +27,18 @@ def get_device():
     return torch.device("cpu")
 
 
+def get_amp_dtype(device, enabled):
+    if not enabled or device.type != "cuda":
+        return None
+    if torch.cuda.is_bf16_supported(including_emulation=False):
+        return torch.bfloat16
+    return torch.float16
+
+
+def autocast(device, amp_dtype):
+    return torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None)
+
+
 def get_rng_states():
     states = {"cpu": torch.get_rng_state()}
 
@@ -142,8 +154,14 @@ def train_steps(
     max_steps,
     log_every,
     accum_steps=1,
+    amp_dtype=None,
+    scaler=None,
 ):
     model.train()
+
+    # No-op scalar
+    if scaler is None:
+        scaler = torch.amp.GradScaler(device.type, enabled=False)
 
     total_loss = 0.0
     total_tokens = 0
@@ -160,25 +178,30 @@ def train_steps(
 
         for micro in microbatches:
             micro = to_device(micro, device)
-            logits = model(
-                micro["enc_input"],
-                micro["dec_input"],
-                micro["enc_self_attn_mask"],
-                micro["dec_self_attn_mask"],
-                micro["dec_cross_attn_mask"],
-            )
+            with autocast(device, amp_dtype):
+                logits = model(
+                    micro["enc_input"],
+                    micro["dec_input"],
+                    micro["enc_self_attn_mask"],
+                    micro["dec_self_attn_mask"],
+                    micro["dec_cross_attn_mask"],
+                )
 
+            # Loss outside autocast
             n_tokens = micro["n_tokens"]
             loss = criterion(logits, micro["target"], n_tokens)
 
             # Accumulate stats every microbatch
             accum_loss += loss.item() * n_tokens
 
-            scaled_loss = loss * n_tokens / accum_tokens
-            scaled_loss.backward()
+            weighted_loss = loss * n_tokens / accum_tokens
+            scaler.scale(weighted_loss).backward()
 
         lr = scheduler.get_last_lr()[0]  # the learning rate used for this update
-        optimizer.step()
+
+        # Unscale the grads, skip update on inf/NaN
+        scaler.step(optimizer)
+        scaler.update()
         scheduler.step()
         optimizer.zero_grad()
 
@@ -205,7 +228,7 @@ def train_steps(
 
 
 @torch.no_grad()
-def evaluate(model, loader, criterion, device, log_every):
+def evaluate(model, loader, criterion, device, log_every, amp_dtype=None):
     model.eval()
 
     total_loss = 0.0
@@ -213,13 +236,14 @@ def evaluate(model, loader, criterion, device, log_every):
 
     for i, batch in enumerate(loader, start=1):
         batch = to_device(batch, device)
-        logits = model(
-            batch["enc_input"],
-            batch["dec_input"],
-            batch["enc_self_attn_mask"],
-            batch["dec_self_attn_mask"],
-            batch["dec_cross_attn_mask"],
-        )
+        with autocast(device, amp_dtype):
+            logits = model(
+                batch["enc_input"],
+                batch["dec_input"],
+                batch["enc_self_attn_mask"],
+                batch["dec_self_attn_mask"],
+                batch["dec_cross_attn_mask"],
+            )
 
         n_tokens = batch["n_tokens"]
         loss = criterion(logits, batch["target"], n_tokens)
@@ -234,7 +258,7 @@ def evaluate(model, loader, criterion, device, log_every):
 
 
 @torch.no_grad()
-def show_samples(model, bpe, rows, device, max_len, extra_len):
+def show_samples(model, bpe, rows, device, max_len, extra_len, amp_dtype=None):
     model.eval()
 
     for row in rows:
@@ -242,7 +266,9 @@ def show_samples(model, bpe, rows, device, max_len, extra_len):
             [bpe.encode(row["en"], max_len)], dtype=torch.int64, device=device
         )
         out_len = enc_input.shape[1] + extra_len
-        pred = bpe.decode(greedy_decode(model, bpe, enc_input, out_len))
+        with autocast(device, amp_dtype):
+            ids = greedy_decode(model, bpe, enc_input, out_len)
+        pred = bpe.decode(ids)
         print(f"English: {row['en']}, Pred: {pred}, Actual: {row['de']}")
 
 
@@ -276,7 +302,9 @@ def main():
     if os.path.exists(tokenizer_path):
         print(f"Loading tokenizer from {tokenizer_path}")
     else:
-        print(f"Training tokenizer (vocab {cfg.bpe_vocab_size}), saving to {tokenizer_path}")
+        print(
+            f"Training tokenizer (vocab {cfg.bpe_vocab_size}), saving to {tokenizer_path}"
+        )
 
     t0 = time.perf_counter()
     bpe = BPETokenizer(
@@ -336,6 +364,10 @@ def main():
 
     criterion = partial(loss_fn, pad_id=bpe.pad_id, label_smoothing=cfg.label_smoothing)
 
+    amp_dtype = get_amp_dtype(device, cfg.mixed_precision)
+    scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
+    print(f"Mixed precision: {amp_dtype or 'off (fp32)'}")
+
     # Checkpointing
     resume_step = 0
     best_loss = float("inf")
@@ -350,6 +382,10 @@ def main():
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+
+        # Empty for bf16/fp32
+        if scaler.is_enabled() and checkpoint.get("scaler_state_dict"):
+            scaler.load_state_dict(checkpoint["scaler_state_dict"])
 
         set_rng_states(checkpoint["rng_states"])
         print(
@@ -388,11 +424,15 @@ def main():
             max_steps,
             cfg.log_every,
             cfg.accum_steps,
+            amp_dtype,
+            scaler,
         )
         global_step += n_steps
 
         t0 = time.perf_counter()
-        val_loss = evaluate(model, val_loader, criterion, device, cfg.log_every)
+        val_loss = evaluate(
+            model, val_loader, criterion, device, cfg.log_every, amp_dtype
+        )
         print(
             f"step {global_step}/{max_steps} | Val Avg. Loss {val_loss:.4f} | "
             f"{format_time(time.perf_counter() - t0)}"
@@ -420,6 +460,7 @@ def main():
             device,
             cfg.max_len,
             cfg.max_extra_len,
+            amp_dtype,
         )
 
         checkpoint = {
@@ -428,6 +469,7 @@ def main():
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
             "rng_states": get_rng_states(),
             "config": dataclasses.asdict(cfg),
         }
@@ -454,16 +496,17 @@ def main():
         print(f"Computing test BLEU on {len(test)} sentences (beam {cfg.beam_size})")
 
         t0 = time.perf_counter()
-        bleu, signature = compute_bleu(
-            model,
-            bpe,
-            test,
-            device,
-            cfg.max_len,
-            cfg.max_extra_len,
-            cfg.beam_size,
-            cfg.beam_alpha,
-        )
+        with autocast(device, amp_dtype):
+            bleu, signature = compute_bleu(
+                model,
+                bpe,
+                test,
+                device,
+                cfg.max_len,
+                cfg.max_extra_len,
+                cfg.beam_size,
+                cfg.beam_alpha,
+            )
         print(
             f"Test BLEU (best.pt from step {best['global_step']}, beam {cfg.beam_size}): {bleu.score:.2f} "
             f"({format_time(time.perf_counter() - t0)})"
