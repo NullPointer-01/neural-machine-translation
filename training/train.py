@@ -1,5 +1,7 @@
 import dataclasses
+import logging
 import os
+import sys
 import time
 from functools import partial
 
@@ -17,6 +19,26 @@ from nmt.models.transformer import build_transformer
 from nmt.training.config import Config
 from nmt.training.scheduler import NoamScheduler
 from nmt.training.utils import compute_bleu, greedy_decode
+
+logger = logging.getLogger("nmt.training.train")
+
+
+def setup_logging(log_path):
+    # Console and file (appended, so resumed runs continue the same log)
+    fmt = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S"
+    )
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+
+    for handler in (
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(log_path, mode="a"),
+    ):
+        handler.setFormatter(fmt)
+        logger.addHandler(handler)
+
+    logger.propagate = False
 
 
 def get_device():
@@ -76,9 +98,9 @@ def cycle(loader):
 
 def load_data(path):
     if os.path.exists(path):
-        print(f"Loading dataset from {path}")
+        logger.info(f"Loading dataset from {path}")
         return datasets.load_from_disk(path)
-    print(f"No dataset at {path}")
+    logger.info(f"No dataset at {path}")
     return download_iwslt14(path)
 
 
@@ -167,7 +189,6 @@ def train_steps(
     total_tokens = 0
 
     start = time.perf_counter()
-    log_start, log_tokens = start, 0
 
     for i in range(1, n_steps + 1):
         current_step = global_step + i
@@ -207,20 +228,16 @@ def train_steps(
 
         total_loss += accum_loss
         total_tokens += accum_tokens
-        log_tokens += accum_tokens
 
         if current_step % log_every == 0:
-            log_time = time.perf_counter() - log_start
-            print(
+            logger.info(
                 f"step {current_step}/{max_steps} | "
-                f"loss {accum_loss / accum_tokens:.4f} | lr {lr:.2e} | "
-                f"{format_time(log_time)} | {log_tokens / log_time:,.0f} tgt tok/s"
+                f"loss {accum_loss / accum_tokens:.4f} | lr {lr:.2e}"
             )
-            log_start, log_tokens = time.perf_counter(), 0
 
     avg_loss = total_loss / total_tokens
     train_time = time.perf_counter() - start
-    print(
+    logger.info(
         f"step {global_step + n_steps}/{max_steps} | Train Avg. Loss {avg_loss:.4f} | "
         f"{format_time(train_time)} ({train_time / n_steps:.2f}s/step)"
     )
@@ -252,7 +269,7 @@ def evaluate(model, loader, criterion, device, log_every, amp_dtype=None):
         total_tokens += n_tokens
 
         if i % log_every == 0:
-            print(f"val batch {i}/{len(loader)} | loss {loss.item():.4f}")
+            logger.info(f"val batch {i}/{len(loader)} | loss {loss.item():.4f}")
 
     return total_loss / total_tokens
 
@@ -269,58 +286,50 @@ def show_samples(model, bpe, rows, device, max_len, extra_len, amp_dtype=None):
         with autocast(device, amp_dtype):
             ids = greedy_decode(model, bpe, enc_input, out_len)
         pred = bpe.decode(ids)
-        print(f"English: {row['en']}, Pred: {pred}, Actual: {row['de']}")
+        logger.info(f"English: {row['en']}, Pred: {pred}, Actual: {row['de']}")
 
 
 def main():
     run_start = time.perf_counter()
     cfg = Config()
 
+    checkpoint_dir = cfg.checkpoint_dir
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    setup_logging(os.path.join(checkpoint_dir, "train.log"))
+
     device = get_device()
-    print(f"Using device: {device}")
-    print(f"Config: {cfg}")
+    logger.info(f"Using device: {device}")
+    logger.info(f"Config: {cfg}")
 
     torch.manual_seed(cfg.seed)
 
-    t0 = time.perf_counter()
     ds = load_data(cfg.data_path)
     train = subset(ds["train"], cfg.train_size)
     val = subset(ds["validation"], cfg.val_size)
     test = subset(ds["test"], cfg.test_size)
-    print(
-        f"Data: train {len(train)} | val {len(val)} | test {len(test)} "
-        f"({format_time(time.perf_counter() - t0)})"
-    )
-
-    checkpoint_dir = cfg.checkpoint_dir
-    os.makedirs(checkpoint_dir, exist_ok=True)
+    logger.info(f"Data: train {len(train)} | val {len(val)} | test {len(test)}")
 
     checkpoint_path = os.path.join(checkpoint_dir, "last.pt")
     best_path = os.path.join(checkpoint_dir, "best.pt")
 
     tokenizer_path = os.path.join(checkpoint_dir, cfg.tokenizer_path)
     if os.path.exists(tokenizer_path):
-        print(f"Loading tokenizer from {tokenizer_path}")
+        logger.info(f"Loading tokenizer from {tokenizer_path}")
     else:
-        print(
+        logger.info(
             f"Training tokenizer (vocab {cfg.bpe_vocab_size}), saving to {tokenizer_path}"
         )
 
-    t0 = time.perf_counter()
     bpe = BPETokenizer(
         train,
         path=tokenizer_path,
         vocab_size=cfg.bpe_vocab_size,
     )
-    print(
-        f"Tokenizer vocab size: {bpe.vocab_size} ({format_time(time.perf_counter() - t0)})"
-    )
+    logger.info(f"Tokenizer vocab size: {bpe.vocab_size}")
 
-    print("Encoding train and val sets")
-    t0 = time.perf_counter()
+    logger.info("Encoding train and val sets")
     train_ds = TranslationDataset(bpe, train, cfg.max_len)
     val_ds = TranslationDataset(bpe, val, cfg.max_len)
-    print(f"Encoded in {format_time(time.perf_counter() - t0)}")
 
     collate = partial(collate_fn, pad_id=bpe.pad_id)
 
@@ -336,7 +345,7 @@ def main():
         batch_sampler=RandomBatchSampler(val_ds, cfg.max_tokens, shuffle=False),
         collate_fn=collate,
     )
-    print(
+    logger.info(
         f"Batches per epoch: train {len(train_loader)} "
         f"({len(train_loader) // cfg.accum_steps} updates) | val {len(val_loader)}"
     )
@@ -353,7 +362,7 @@ def main():
         dropout=cfg.dropout,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Model parameters: {n_params / 1e6:.1f}M")
+    logger.info(f"Model parameters: {n_params / 1e6:.1f}M")
 
     optimizer = torch.optim.Adam(
         model.parameters(), lr=cfg.lr, betas=cfg.betas, eps=cfg.eps
@@ -366,14 +375,14 @@ def main():
 
     amp_dtype = get_amp_dtype(device, cfg.mixed_precision)
     scaler = torch.amp.GradScaler(device.type, enabled=amp_dtype == torch.float16)
-    print(f"Mixed precision: {amp_dtype or 'off (fp32)'}")
+    logger.info(f"Mixed precision: {amp_dtype or 'off (fp32)'}")
 
     # Checkpointing
     resume_step = 0
     best_loss = float("inf")
 
     if os.path.exists(checkpoint_path):
-        print(f"Resuming from {checkpoint_path}")
+        logger.info(f"Resuming from {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
 
         resume_step = checkpoint["global_step"]
@@ -388,26 +397,24 @@ def main():
             scaler.load_state_dict(checkpoint["scaler_state_dict"])
 
         set_rng_states(checkpoint["rng_states"])
-        print(
+        logger.info(
             f"Resumed at step {resume_step}/{cfg.max_steps} | "
             f"best val loss {best_loss:.4f} | lr {scheduler.get_last_lr()[0]:.2e}"
         )
     else:
-        print(f"No checkpoint at {checkpoint_path}, starting from step 0")
+        logger.info(f"No checkpoint at {checkpoint_path}, starting from step 0")
 
     max_steps = cfg.max_steps  # Total training steps
     batches = cycle(train_loader)
     global_step = resume_step  # Optimizer updates completed so far
 
     if global_step >= max_steps:
-        print(f"Already at step {global_step}/{max_steps}, skipping training")
+        logger.info(f"Already at step {global_step}/{max_steps}, skipping training")
     else:
-        print(
+        logger.info(
             f"Training steps {global_step + 1}-{max_steps} | "
             f"eval every {cfg.eval_every} | {cfg.accum_steps} x {cfg.max_tokens} tokens per update"
         )
-
-    train_start = time.perf_counter()
 
     while global_step < max_steps:
         block_start = time.perf_counter()
@@ -433,7 +440,7 @@ def main():
         val_loss = evaluate(
             model, val_loader, criterion, device, cfg.log_every, amp_dtype
         )
-        print(
+        logger.info(
             f"step {global_step}/{max_steps} | Val Avg. Loss {val_loss:.4f} | "
             f"{format_time(time.perf_counter() - t0)}"
         )
@@ -450,9 +457,9 @@ def main():
                 best_path,
             )
 
-            print(f"Best loss saved: {best_loss}, step {global_step}/{max_steps}")
+            logger.info(f"Best loss saved: {best_loss}, step {global_step}/{max_steps}")
 
-        print("Samples (greedy):")
+        logger.info("Samples (greedy):")
         show_samples(
             model,
             bpe,
@@ -473,27 +480,25 @@ def main():
             "rng_states": get_rng_states(),
             "config": dataclasses.asdict(cfg),
         }
-        t0 = time.perf_counter()
         torch.save(checkpoint, checkpoint_path)
-        print(
-            f"Checkpoint saved: {checkpoint_path} (step {global_step}/{max_steps}) "
-            f"({format_time(time.perf_counter() - t0)})"
-        )
+        logger.info(f"Checkpoint saved: {checkpoint_path} (step {global_step}/{max_steps})")
 
         block_time = time.perf_counter() - block_start
         eta = (max_steps - global_step) / n_steps * block_time
-        print(
+        logger.info(
             f"step {global_step}/{max_steps} | block {format_time(block_time)} | "
-            f"training {format_time(time.perf_counter() - train_start)} | ETA {format_time(eta)}"
+            f"ETA {format_time(eta)}"
         )
 
     if os.path.exists(best_path):
         best = torch.load(best_path, map_location="cpu", weights_only=True)
         model.load_state_dict(best["model_state_dict"])
-        print(
+        logger.info(
             f"Loaded {best_path} (step {best['global_step']}, val loss {best['val_loss']:.4f})"
         )
-        print(f"Computing test BLEU on {len(test)} sentences (beam {cfg.beam_size})")
+        logger.info(
+            f"Computing test BLEU on {len(test)} sentences (beam {cfg.beam_size})"
+        )
 
         t0 = time.perf_counter()
         with autocast(device, amp_dtype):
@@ -507,16 +512,16 @@ def main():
                 cfg.beam_size,
                 cfg.beam_alpha,
             )
-        print(
+        logger.info(
             f"Test BLEU (best.pt from step {best['global_step']}, beam {cfg.beam_size}): {bleu.score:.2f} "
             f"({format_time(time.perf_counter() - t0)})"
         )
-        print(bleu)
-        print(f"sacreBLEU signature: {signature}")
+        logger.info(bleu)
+        logger.info(f"sacreBLEU signature: {signature}")
     else:
-        print(f"No checkpoint at {best_path}, skipping test BLEU")
+        logger.info(f"No checkpoint at {best_path}, skipping test BLEU")
 
-    print(f"Complete in {format_time(time.perf_counter() - run_start)}")
+    logger.info(f"Complete in {format_time(time.perf_counter() - run_start)}")
 
 
 if __name__ == "__main__":
