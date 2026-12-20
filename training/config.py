@@ -30,6 +30,7 @@ class Config:
     accum_steps: int = 12  # micro-batches per optimizer update
     label_smoothing: float = 0.1
     mixed_precision: bool = True
+    compile_model: bool = True
     eval_every: int = 500  # evaluate + save a checkpoint every N updates
     log_every: int = 50  # print the loss every N steps
     checkpoint_dir: str = "checkpoints/iwslt14_base"
