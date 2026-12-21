@@ -67,18 +67,24 @@ def build_transformer(
     h=8,
     seq_len=5000,
     dropout=0.1,
+    attn_dropout=None,
+    ffn_dropout=None,
 ):
+    # Residual/embedding dropout is used for attention weights and FFN inner layer unless set separately
+    attn_dropout = dropout if attn_dropout is None else attn_dropout
+    ffn_dropout = dropout if ffn_dropout is None else ffn_dropout
+
     # Encoder
-    enc_self_attention = MultiHeadAttention(h, d_model, dropout)
-    enc_ffn = FeedForwardNetwork(d_model, d_ff, dropout)
+    enc_self_attention = MultiHeadAttention(h, d_model, attn_dropout)
+    enc_ffn = FeedForwardNetwork(d_model, d_ff, ffn_dropout)
     encoderLayer = EncoderLayer(enc_self_attention, enc_ffn, d_model, dropout)
     encoder = Encoder(encoderLayer, N)
     enc_embed = Embedding(d_model, vocab_size)
 
     # Decoder
-    dec_self_attention = MultiHeadAttention(h, d_model, dropout)
-    dec_cross_attention = MultiHeadAttention(h, d_model, dropout)
-    dec_ffn = FeedForwardNetwork(d_model, d_ff, dropout)
+    dec_self_attention = MultiHeadAttention(h, d_model, attn_dropout)
+    dec_cross_attention = MultiHeadAttention(h, d_model, attn_dropout)
+    dec_ffn = FeedForwardNetwork(d_model, d_ff, ffn_dropout)
     decoderLayer = DecoderLayer(
         dec_self_attention, dec_cross_attention, dec_ffn, d_model, dropout
     )
@@ -102,8 +108,10 @@ def build_transformer(
     dec_embed.embedding.weight = projection.linear.weight
     enc_embed.embedding.weight = projection.linear.weight
 
-    # Xavier initialization
-    for p in model.parameters():
-        if p.dim() > 1:
-            nn.init.xavier_uniform_(p)
+    # Re-initialise every layer separately
+    for module in model.modules():
+        if isinstance(module, (MultiHeadAttention, FeedForwardNetwork)):
+            module.reset_parameters()
+
+    nn.init.normal_(projection.linear.weight, mean=0.0, std=d_model**-0.5)
     return model

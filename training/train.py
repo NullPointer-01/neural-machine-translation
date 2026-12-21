@@ -360,14 +360,21 @@ def main():
         h=cfg.h,
         seq_len=cfg.seq_len,
         dropout=cfg.dropout,
+        attn_dropout=cfg.attn_dropout,
+        ffn_dropout=cfg.ffn_dropout,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     logger.info(f"Model parameters: {n_params / 1e6:.1f}M")
 
     # Fused Adam: one kernel for all parameter updates (CUDA only)
     fused = device.type == "cuda"
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, fused=fused
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=cfg.lr,
+        betas=cfg.betas,
+        eps=cfg.eps,
+        weight_decay=cfg.weight_decay,
+        fused=fused,
     )
     scheduler = NoamScheduler(
         optimizer, cfg.d_model, warmup_steps=cfg.warmup_steps, factor=cfg.noam_factor

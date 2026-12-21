@@ -11,6 +11,11 @@ class FeedForwardNetwork(nn.Module):
         self.w_2 = nn.Linear(d_ff, d_model)
         self.dropout = nn.Dropout(dropout)
 
+    def reset_parameters(self):
+        # PyTorch's default nn.Linear Kaiming uniform init (uniform ±1/sqrt(fan_in))
+        self.w_1.reset_parameters()
+        self.w_2.reset_parameters()
+
     def forward(self, x):
         # (batch, seq_len, d_model) -> (batch, seq_len, d_ff)
         x = self.w_1(x).relu()
