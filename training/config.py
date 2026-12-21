@@ -20,7 +20,9 @@ class Config:
     d_ff: int = 1024
     h: int = 4
     seq_len: int = 5000
-    dropout: float = 0.1
+    dropout: float = 0.3
+    attn_dropout: float = 0.0
+    ffn_dropout: float = 0.0
 
     # Training
     max_steps: int = 50000

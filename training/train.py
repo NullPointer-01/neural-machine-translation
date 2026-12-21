@@ -360,6 +360,8 @@ def main():
         h=cfg.h,
         seq_len=cfg.seq_len,
         dropout=cfg.dropout,
+        attn_dropout=cfg.attn_dropout,
+        ffn_dropout=cfg.ffn_dropout,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     logger.info(f"Model parameters: {n_params / 1e6:.1f}M")
