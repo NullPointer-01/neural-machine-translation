@@ -366,8 +366,13 @@ def main():
 
     # Fused Adam: one kernel for all parameter updates (CUDA only)
     fused = device.type == "cuda"
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, fused=fused
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=cfg.lr,
+        betas=cfg.betas,
+        eps=cfg.eps,
+        weight_decay=cfg.weight_decay,
+        fused=fused,
     )
     scheduler = NoamScheduler(
         optimizer, cfg.d_model, warmup_steps=cfg.warmup_steps, factor=cfg.noam_factor
